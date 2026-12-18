@@ -1,0 +1,122 @@
+---
+- name: SELinux permissive
+  ansible.posix.selinux:
+    policy: targeted
+    state: permissive
+
+- name: Disable rx-gro-hw (runtime)
+  ansible.builtin.command: "ethtool --offload {{ bastion_iface }} rx-gro-hw off"
+  when: bastion_disable_gro | bool
+  changed_when: false
+  failed_when: false
+
+- name: Disable rx-gro-hw (persisten via NetworkManager)
+  ansible.builtin.command: "nmcli c modify {{ bastion_iface }} ethtool.feature-rx-gro-hw off"
+  when: bastion_disable_gro | bool
+  changed_when: false
+
+- name: Install paket dasar
+  ansible.builtin.dnf:
+    name: "{{ bastion_packages }}"
+    state: present
+
+- name: Generate SSH key ed25519 untuk node NKP
+  ansible.builtin.command:
+    argv: [ssh-keygen, -t, ed25519, -N, "", -C, "{{ bastion_ssh_key_comment }}", -f, "{{ bastion_home }}/.ssh/id_ed25519"]
+    creates: "{{ bastion_home }}/.ssh/id_ed25519"
+  become: false
+
+- name: Install docker
+  ansible.builtin.include_role:
+    name: docker
+
+- name: Tambah {{ bastion_user }} ke group docker
+  ansible.builtin.user:
+    name: "{{ bastion_user }}"
+    groups: docker
+    append: true
+
+- name: Reset koneksi agar group docker aktif
+  ansible.builtin.meta: reset_connection
+
+# --- Trust sertifikat registry
+- name: Direktori docker certs.d
+  ansible.builtin.file:
+    path: "{{ item | dirname }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ mirror_registry_cacert }}"
+    - "{{ app_registry_cacert }}"
+
+- name: Copy CA mirror registry
+  ansible.builtin.copy:
+    src: "{{ local_artifacts_dir }}/certs/domain.crt"
+    dest: "{{ item }}"
+    mode: "0644"
+  loop:
+    - "{{ mirror_registry_cacert }}"
+    - /etc/pki/ca-trust/source/anchors/nkp-mirror-registry.crt
+  notify: Update CA trust
+
+- name: Copy CA private (app) registry
+  ansible.builtin.copy:
+    src: "{{ app_registry_cert_src }}"
+    dest: "{{ item }}"
+    mode: "0644"
+  loop:
+    - "{{ app_registry_cacert }}"
+    - /etc/pki/ca-trust/source/anchors/nkp-app-registry.crt
+  notify: Update CA trust
+
+- name: Flush handlers
+  ansible.builtin.meta: flush_handlers
+
+- name: docker login ke mirror registry
+  ansible.builtin.shell: >
+    echo "$REG_PASSWORD" | docker login -u {{ mirror_registry_username | quote }}
+    --password-stdin {{ mirror_registry_endpoint }}
+  environment:
+    REG_PASSWORD: "{{ mirror_registry_password }}"
+  become: false
+  changed_when: false
+  no_log: true
+
+# --- kubectl & helm
+- name: Install kubectl {{ kubectl_version }}
+  ansible.builtin.get_url:
+    url: "{{ kubectl_url }}"
+    dest: /usr/local/bin/kubectl
+    mode: "0755"
+  when: bastion_install_kubectl | bool
+
+- name: Cek helm
+  ansible.builtin.stat:
+    path: /usr/local/bin/helm
+  register: helm_bin
+
+- name: Install helm {{ helm_version }}
+  when:
+    - bastion_install_helm | bool
+    - not helm_bin.stat.exists
+  block:
+    - name: Download & extract helm
+      ansible.builtin.unarchive:
+        src: "{{ helm_url }}"
+        dest: /tmp
+        remote_src: true
+    - name: Pasang binary helm
+      ansible.builtin.copy:
+        src: /tmp/linux-amd64/helm
+        dest: /usr/local/bin/helm
+        remote_src: true
+        mode: "0755"
+
+- name: Verifikasi tools
+  ansible.builtin.command: "{{ item }}"
+  loop:
+    - kubectl version --client
+    - helm version
+    - docker version --format '{{ "{{" }}.Server.Version{{ "}}" }}'
+  changed_when: false
+  become: false

@@ -1,0 +1,79 @@
+# Ansible – Deploy NKP Airgap (Nutanix Kubernetes Platform)
+
+Otomasi dari panduan
+[04b-deploying-airgap-nkp-from-scratch-with-cli.md](https://github.com/dimMaryanto93/ntnx-ncs-core/blob/main/docs/04b-deploying-airgap-nkp-from-scratch-with-cli.md).
+
+## Topologi (default lab)
+
+| Host | IP | Role |
+|------|----|------|
+| ns1.nutanix.local | 10.10.20.1 | DNS (BIND) |
+| airgap.nutanix.local | 10.10.20.2 | Private mirror registry (`registry:2`, port 5000) |
+| bastion | 10.10.20.3 | NKP CLI, docker, kubectl, helm |
+| registry.nutanix.local | 10.10.20.50 | nginx → Nexus OSS (registry image aplikasi) |
+
+Semua host Rocky Linux 9. User `nutanix` punya akses sudo.
+
+## Tahapan (`site.yml`)
+
+| Tag | Play | Isi |
+|-----|------|-----|
+| `dns` | dns_bind | bind, forward/reverse zone, firewall, tes `dig` |
+| `mirror` | docker + mirror_registry | htpasswd, cert wildcard self-signed, container `registry:2`, firewall 5000 |
+| `appregistry` | app_registry_proxy | nginx TLS reverse proxy ke Nexus (8081/8086/8087) |
+| `bastion` | bastion | SELinux permissive, GRO off, ssh key, docker, trust CA, docker login, kubectl, helm |
+| `bundle` | nkp_bundle | extract bundle, install `nkp`, `docker load` bootstrap image, `nkp push bundle` x3 |
+| `mgmt` | nkp_cluster (management) | `nkp create cluster nutanix --self-managed` + dashboard |
+| `workload` | nkp_cluster (workload) | `nkp create cluster nutanix` + private registry |
+
+## Persiapan
+
+1. Controller: Linux/WSL dengan Ansible >= 2.15.
+   ```bash
+   ansible-galaxy collection install -r requirements.yml
+   ```
+2. Sesuaikan `inventory/hosts.yml` dan `group_vars/all/main.yml`. Wajib diisi:
+   `nutanix_endpoint`, `nutanix_pe_cluster`, `nutanix_subnet`, `nutanix_storage_container`,
+   `nkp_vm_image`, VIP dan MetalLB range untuk tiap cluster (tidak boleh bentrok).
+3. Buat vault:
+   ```bash
+   cp group_vars/all/vault.yml.example group_vars/all/vault.yml
+   ansible-vault encrypt group_vars/all/vault.yml
+   ```
+4. Unduh **NKP Airgapped Bundle** dari Nutanix Portal. Letakkan di `~/nkp` pada bastion, atau isi
+   `nkp_bundle_local_src` supaya di-copy dari controller.
+5. Upload image `nkp-rocky-9.5-*.qcow2` ke Prism Central. Langkah ini tidak termasuk dalam dokumen maupun playbook.
+6. Nexus OSS sudah terpasang di host `registry` (artikel terpisah), dan user `nkp-user` sudah dibuat.
+
+## Menjalankan
+
+```bash
+ansible-playbook site.yml --ask-vault-pass                 # semua tahap
+ansible-playbook site.yml --ask-vault-pass --tags mirror   # per tahap
+ansible-playbook site.yml --ask-vault-pass --tags mgmt
+```
+
+Pembuatan cluster bisa memakan waktu 30–60 menit. Pantau dari bastion:
+`tail -f ~/nkp/logs/create-<cluster>.log`.
+
+Kubeconfig disimpan di `~/nkp/<cluster-name>.conf` pada bastion. Kredensial dashboard Kommander ada di
+`~/nkp/<mgmt-cluster>-dashboard.txt`.
+
+## Perbedaan dengan dokumen asli
+
+- **htpasswd** dibuat dengan `httpd-tools`, bukan image `xmartlabs/htpasswd`, supaya tidak perlu pull image.
+- Path named.conf yang benar di Rocky 9 adalah `/etc/named.conf`. `allow-query` di-set `any` agar host lain bisa query.
+- Perintah `named-checkzone` memakai nama zone yang benar. Record PTR di-generate otomatis dari `dns_records`.
+- Permission sertifikat nginx 0644/0640, bukan 777. Ada SELinux boolean `httpd_can_network_connect`.
+- Cert dan key mirror registry di-fetch ke `artifacts/certs/` di controller, lalu didistribusikan ke bastion dan host nginx. Ini menggantikan `scp` manual.
+- `kubectl` dan `helm` dipasang dengan versi yang di-pin, bukan script `get-helm-3`.
+- Secret dikirim lewat environment variable (seperti `export` di dokumen) dan tidak ditulis ke log Ansible.
+- Workload cluster dibuat dengan `--kubeconfig=<mgmt>.conf` (`nkp_workload_via_mgmt: true`) supaya langsung di-manage Kommander. Set `false` untuk mengikuti dokumen persis.
+- `control_plane_vip` dan `metallb_ip_range` workload default berbeda dari management (dokumen memakai contoh yang sama).
+
+## Idempotensi
+
+- Container registry, htpasswd, dan cert tidak dibuat ulang bila sudah ada.
+- `docker load` dan `nkp push bundle` memakai marker di `~/nkp/.markers/`. Hapus marker untuk push ulang.
+- `nkp create cluster` dilewati bila `~/nkp/<cluster>.conf` sudah ada. Bila create gagal di tengah jalan,
+  bersihkan dulu sisa bootstrap/VM (`nkp delete bootstrap`, hapus VM di Prism) sebelum menjalankan ulang.

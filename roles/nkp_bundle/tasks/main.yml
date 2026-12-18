@@ -1,0 +1,127 @@
+---
+- name: Workdir NKP
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ bastion_user }}"
+    group: "{{ bastion_user }}"
+    mode: "0755"
+  loop:
+    - "{{ nkp_workdir }}"
+    - "{{ nkp_workdir }}/.markers"
+    - "{{ nkp_workdir }}/logs"
+
+- name: Copy bundle dari controller (opsional, file besar)
+  ansible.builtin.copy:
+    src: "{{ nkp_bundle_local_src }}"
+    dest: "{{ nkp_workdir }}/"
+    owner: "{{ bastion_user }}"
+    mode: "0644"
+  when: nkp_bundle_local_src | length > 0
+
+- name: Cari bundle tarball
+  ansible.builtin.find:
+    paths: "{{ nkp_workdir }}"
+    patterns: "{{ nkp_bundle_glob }}"
+  register: bundle_tar
+
+- name: Cari direktori bundle yang sudah di-extract
+  ansible.builtin.find:
+    paths: "{{ nkp_workdir }}"
+    patterns: "nkp-v2*"
+    file_type: directory
+  register: bundle_dirs
+
+- name: Pastikan bundle tersedia
+  ansible.builtin.assert:
+    that: bundle_tar.matched > 0 or bundle_dirs.matched > 0
+    fail_msg: >-
+      Bundle {{ nkp_bundle_glob }} tidak ditemukan di {{ nkp_workdir }}.
+      Upload dulu atau isi nkp_bundle_local_src.
+
+- name: Extract bundle (tar -zxvf)
+  ansible.builtin.unarchive:
+    src: "{{ bundle_tar.files | map(attribute='path') | sort | last }}"
+    dest: "{{ nkp_workdir }}"
+    remote_src: true
+    owner: "{{ bastion_user }}"
+    group: "{{ bastion_user }}"
+  when: bundle_dirs.matched == 0
+
+- name: Cari ulang direktori bundle
+  ansible.builtin.find:
+    paths: "{{ nkp_workdir }}"
+    patterns: "nkp-v2*"
+    file_type: directory
+  register: bundle_dirs
+
+- name: Set nkp_bundle_dir (versi terbaru)
+  ansible.builtin.set_fact:
+    nkp_bundle_dir: "{{ bundle_dirs.files | map(attribute='path') | sort | last }}"
+
+- name: Install nkp CLI ke /usr/local/bin
+  ansible.builtin.copy:
+    src: "{{ nkp_bundle_dir }}/cli/nkp"
+    dest: /usr/local/bin/nkp
+    remote_src: true
+    mode: "0755"
+
+- name: nkp version
+  ansible.builtin.command: nkp version
+  register: nkp_ver
+  changed_when: false
+  become: false
+
+- name: Tampilkan versi nkp
+  ansible.builtin.debug:
+    var: nkp_ver.stdout_lines
+
+- name: Load image bootstrap & image-builder, lalu push bundle
+  become: false
+  block:
+    - name: Cari image bootstrap & image builder
+      ansible.builtin.find:
+        paths: "{{ nkp_bundle_dir }}"
+        patterns: ["konvoy-bootstrap-image*.tar", "nkp-image-builder-image*.tar"]
+      register: boot_images
+
+    - name: docker load
+      ansible.builtin.shell: >
+        docker load -i {{ item.path | quote }}
+        && touch {{ nkp_workdir }}/.markers/load-{{ item.path | basename }}
+      args:
+        creates: "{{ nkp_workdir }}/.markers/load-{{ item.path | basename }}"
+      loop: "{{ boot_images.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+
+    - name: Cari image bundle untuk di-push
+      ansible.builtin.find:
+        paths: "{{ nkp_bundle_dir }}/{{ item | dirname }}"
+        patterns: "{{ item | basename }}"
+      loop: "{{ nkp_image_bundles }}"
+      register: push_bundles
+
+    - name: nkp push bundle ke mirror registry
+      ansible.builtin.shell: >
+        nkp push bundle
+        --bundle {{ item.path | quote }}
+        --to-registry="$MIRROR_REGISTRY_URL"
+        --to-registry-username="$MIRROR_REGISTRY_USERNAME"
+        --to-registry-password="$MIRROR_REGISTRY_PASSWORD"
+        --to-registry-ca-cert-file="$MIRROR_REGISTRY_CACERT"
+        > {{ nkp_workdir }}/logs/push-{{ item.path | basename }}.log 2>&1
+        && touch {{ nkp_workdir }}/.markers/push-{{ item.path | basename }}
+      args:
+        chdir: "{{ nkp_bundle_dir }}"
+        creates: "{{ nkp_workdir }}/.markers/push-{{ item.path | basename }}"
+      environment:
+        MIRROR_REGISTRY_URL: "{{ mirror_registry_url }}"
+        MIRROR_REGISTRY_USERNAME: "{{ mirror_registry_username }}"
+        MIRROR_REGISTRY_PASSWORD: "{{ mirror_registry_password }}"
+        MIRROR_REGISTRY_CACERT: "{{ mirror_registry_cacert }}"
+      loop: "{{ push_bundles.results | map(attribute='files') | flatten }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      async: "{{ nkp_push_timeout }}"
+      poll: 30

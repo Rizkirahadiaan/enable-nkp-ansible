@@ -1,0 +1,60 @@
+# {{ ansible_managed }}
+user nginx;
+worker_processes auto;
+error_log /var/log/nginx/error.log;
+pid /run/nginx.pid;
+include /usr/share/nginx/modules/*.conf;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include             /etc/nginx/mime.types;
+    default_type        application/octet-stream;
+    sendfile            on;
+    client_max_body_size {{ app_registry_client_max_body_size }};
+
+    server {
+        listen 443 ssl;
+        server_name {{ app_registry_fqdn }};
+
+        ssl_certificate     /etc/nginx/certs/registry-ca.crt;
+        ssl_certificate_key /etc/nginx/certs/registry-ca.key;
+
+        # Nexus UI
+        location / {
+            proxy_pass http://localhost:{{ app_registry_ui_port }};
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        # Docker group repository
+        location /v2 {
+            proxy_pass http://localhost:{{ app_registry_docker_port }};
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Ssl on;
+            proxy_set_header Connection "";
+            proxy_http_version 1.1;
+            proxy_buffering off;
+        }
+
+        # Docker hosted repository
+        location /v2/hosted {
+            proxy_pass http://localhost:{{ app_registry_hosted_port }};
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Ssl on;
+            proxy_set_header Connection "";
+            proxy_http_version 1.1;
+            proxy_buffering off;
+        }
+    }
+}

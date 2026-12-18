@@ -1,0 +1,7 @@
+---
+# Salin ke vault.yml lalu enkripsi:
+#   cp group_vars/all/vault.yml.example group_vars/all/vault.yml
+#   ansible-vault encrypt group_vars/all/vault.yml
+vault_mirror_registry_password: "CHANGE_ME"
+vault_nutanix_password: "CHANGE_ME"
+vault_private_registry_password: "CHANGE_ME"

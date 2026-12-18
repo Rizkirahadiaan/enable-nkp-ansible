@@ -1,0 +1,158 @@
+---
+- name: Install httpd-tools (htpasswd) & openssl
+  ansible.builtin.dnf:
+    name: [httpd-tools, openssl]
+    state: present
+
+- name: Buat direktori registry
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ mirror_registry_base_dir }}/certs"
+    - "{{ mirror_registry_base_dir }}/auth"
+    - "{{ mirror_registry_data_dir }}"
+
+# --- htpasswd (dokumen memakai image xmartlabs/htpasswd; di sini pakai httpd-tools agar tidak perlu pull image)
+- name: Cek kredensial htpasswd
+  ansible.builtin.command:
+    argv: [htpasswd, -vb, "{{ mirror_registry_base_dir }}/auth/htpasswd", "{{ mirror_registry_username }}", "{{ mirror_registry_password }}"]
+  register: htpasswd_check
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Generate htpasswd (bcrypt)
+  ansible.builtin.command:
+    argv: [htpasswd, -Bbc, "{{ mirror_registry_base_dir }}/auth/htpasswd", "{{ mirror_registry_username }}", "{{ mirror_registry_password }}"]
+  when: htpasswd_check.rc != 0
+  no_log: true
+
+# --- Self-signed wildcard certificate
+- name: Generate sertifikat self-signed (CN={{ mirror_registry_cert_cn }})
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - req
+      - -newkey
+      - rsa:4096
+      - -nodes
+      - -sha256
+      - -x509
+      - -days
+      - "{{ mirror_registry_cert_days }}"
+      - -keyout
+      - "{{ mirror_registry_base_dir }}/certs/domain.key"
+      - -out
+      - "{{ mirror_registry_base_dir }}/certs/domain.crt"
+      - -subj
+      - "/CN={{ mirror_registry_cert_cn }}"
+      - -addext
+      - "subjectAltName={{ mirror_registry_cert_sans | join(',') }}"
+    creates: "{{ mirror_registry_base_dir }}/certs/domain.crt"
+
+- name: Permission private key
+  ansible.builtin.file:
+    path: "{{ mirror_registry_base_dir }}/certs/domain.key"
+    mode: "0600"
+
+# --- Container registry:2
+- name: Cek image {{ mirror_registry_image }}
+  ansible.builtin.command: "docker image inspect {{ mirror_registry_image }}"
+  register: reg_image
+  changed_when: false
+  failed_when: false
+
+- name: Load image registry dari tar (airgap)
+  ansible.builtin.command: "docker load -i {{ mirror_registry_image_tar }}"
+  when:
+    - reg_image.rc != 0
+    - mirror_registry_image_tar | length > 0
+
+- name: Cek container {{ mirror_registry_container_name }}
+  ansible.builtin.command: "docker inspect --type container {{ mirror_registry_container_name }}"
+  register: reg_container
+  changed_when: false
+  failed_when: false
+
+- name: Jalankan container registry
+  ansible.builtin.command:
+    argv:
+      - docker
+      - run
+      - -d
+      - -p
+      - "{{ mirror_registry_port }}:5000"
+      - --restart=always
+      - --name
+      - "{{ mirror_registry_container_name }}"
+      - -v
+      - "{{ mirror_registry_data_dir }}:/var/lib/registry:Z"
+      - -v
+      - "{{ mirror_registry_base_dir }}/auth:/auth:Z"
+      - -v
+      - "{{ mirror_registry_base_dir }}/certs:/certs:Z"
+      - -e
+      - REGISTRY_AUTH=htpasswd
+      - -e
+      - REGISTRY_AUTH_HTPASSWD_REALM=Registry Realm
+      - -e
+      - REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd
+      - -e
+      - REGISTRY_HTTP_TLS_CERTIFICATE=/certs/domain.crt
+      - -e
+      - REGISTRY_HTTP_TLS_KEY=/certs/domain.key
+      - "{{ mirror_registry_image }}"
+  when: reg_container.rc != 0
+
+- name: Pastikan container running
+  ansible.builtin.command: "docker start {{ mirror_registry_container_name }}"
+  changed_when: false
+
+# --- Trust sertifikat di host registry (dipakai sebagai sumber cert untuk bastion)
+- name: Direktori docker certs.d
+  ansible.builtin.file:
+    path: "/etc/docker/certs.d/{{ mirror_registry_endpoint }}"
+    state: directory
+    mode: "0755"
+
+- name: Copy cert ke docker certs.d & CA trust
+  ansible.builtin.copy:
+    src: "{{ mirror_registry_base_dir }}/certs/domain.crt"
+    dest: "{{ item }}"
+    remote_src: true
+    mode: "0644"
+  loop:
+    - "{{ mirror_registry_cacert }}"
+    - /etc/pki/ca-trust/source/anchors/nkp-mirror-registry.crt
+  notify: Update CA trust
+
+- name: Buka firewall port {{ mirror_registry_port }}/tcp
+  ansible.posix.firewalld:
+    port: "{{ mirror_registry_port }}/tcp"
+    zone: public
+    permanent: true
+    immediate: true
+    state: enabled
+
+- name: Tunggu registry siap (GET /v2/)
+  ansible.builtin.uri:
+    url: "https://127.0.0.1:{{ mirror_registry_port }}/v2/"
+    url_username: "{{ mirror_registry_username }}"
+    url_password: "{{ mirror_registry_password }}"
+    force_basic_auth: true
+    validate_certs: false
+    status_code: 200
+  register: reg_ready
+  until: reg_ready.status == 200
+  retries: 12
+  delay: 5
+  no_log: true
+
+- name: Ambil sertifikat ke controller (dibagikan ke bastion & app registry)
+  ansible.builtin.fetch:
+    src: "{{ mirror_registry_base_dir }}/certs/{{ item }}"
+    dest: "{{ local_artifacts_dir }}/certs/{{ item }}"
+    flat: true
+  loop: [domain.crt, domain.key]

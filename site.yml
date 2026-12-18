@@ -1,0 +1,48 @@
+---
+# Deploy NKP airgap end-to-end.
+# Jalankan per tahap dengan --tags: dns, mirror, appregistry, bastion, bundle, mgmt, workload
+
+- name: 1. DNS server (BIND)
+  hosts: dns_servers
+  tags: [dns]
+  roles:
+    - dns_bind
+
+- name: 2. Private mirror registry (airgap)
+  hosts: mirror_registry
+  tags: [mirror]
+  roles:
+    - docker
+    - mirror_registry
+
+- name: 3. Private registry untuk images aplikasi (nginx proxy)
+  hosts: app_registry
+  tags: [appregistry]
+  roles:
+    - app_registry_proxy
+
+- name: 4. Siapkan bastion
+  hosts: bastion
+  tags: [bastion]
+  roles:
+    - bastion
+
+- name: 5. Extract NKP bundle & push images ke mirror registry
+  hosts: bastion
+  tags: [bundle]
+  roles:
+    - nkp_bundle
+
+- name: 6. Deploy NKP management (Kommander) cluster
+  hosts: bastion
+  tags: [mgmt]
+  roles:
+    - role: nkp_cluster
+      nkp_cluster_key: management
+
+- name: 7. Deploy NKP workload (managed) cluster
+  hosts: bastion
+  tags: [workload]
+  roles:
+    - role: nkp_cluster
+      nkp_cluster_key: workload

@@ -1,0 +1,58 @@
+---
+# Catatan: Nexus OSS (port 8081/8086/8087) diasumsikan sudah terpasang
+# di host ini sesuai artikel terpisah yang dirujuk dokumen.
+- name: Install nginx
+  ansible.builtin.dnf:
+    name: nginx
+    state: present
+
+- name: Direktori /etc/nginx/certs
+  ansible.builtin.file:
+    path: /etc/nginx/certs
+    state: directory
+    mode: "0755"
+
+- name: Copy sertifikat
+  ansible.builtin.copy:
+    src: "{{ app_registry_cert_src }}"
+    dest: /etc/nginx/certs/registry-ca.crt
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Copy private key
+  ansible.builtin.copy:
+    src: "{{ app_registry_key_src }}"
+    dest: /etc/nginx/certs/registry-ca.key
+    owner: root
+    group: nginx
+    mode: "0640"
+  notify: Reload nginx
+
+- name: Tulis nginx.conf
+  ansible.builtin.template:
+    src: nginx.conf.j2
+    dest: /etc/nginx/nginx.conf
+    backup: true
+    mode: "0644"
+    validate: nginx -t -c %s
+  notify: Reload nginx
+
+- name: SELinux - izinkan nginx proxy ke upstream
+  ansible.posix.seboolean:
+    name: httpd_can_network_connect
+    state: true
+    persistent: true
+  when: ansible_selinux.status | default('disabled') == 'enabled'
+
+- name: Buka firewall https
+  ansible.posix.firewalld:
+    service: https
+    permanent: true
+    immediate: true
+    state: enabled
+
+- name: Enable & start nginx
+  ansible.builtin.systemd:
+    name: nginx
+    enabled: true
+    state: started

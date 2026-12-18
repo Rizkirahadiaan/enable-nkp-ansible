@@ -1,0 +1,105 @@
+---
+- name: Install bind & bind-utils
+  ansible.builtin.dnf:
+    name: [bind, bind-utils]
+    state: present
+
+- name: Backup named.conf dan named.rfc1912.zones (sekali)
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ item }}.orig"
+    remote_src: true
+    force: false
+    mode: preserve
+  loop:
+    - /etc/named.conf
+    - /etc/named.rfc1912.zones
+
+- name: Comment listen-on (listen di semua interface, sesuai dokumen)
+  ansible.builtin.replace:
+    path: /etc/named.conf
+    regexp: '^(\s*)(listen-on(-v6)? port 53 .*)$'
+    replace: '\1// \2'
+  notify: Restart named
+
+- name: Set allow-query
+  ansible.builtin.replace:
+    path: /etc/named.conf
+    regexp: '^(\s*)allow-query\s+\{.*\};'
+    replace: '\1allow-query     { {{ dns_allow_query }}; };'
+  notify: Restart named
+
+- name: Set forwarders (opsional)
+  ansible.builtin.blockinfile:
+    path: /etc/named.conf
+    marker: "// {mark} ANSIBLE MANAGED forwarders"
+    insertafter: '^options\s*\{'
+    block: |
+      forwarders { {% for f in dns_forwarders %}{{ f }}; {% endfor %}};
+    state: "{{ 'present' if dns_forwarders | length > 0 else 'absent' }}"
+  notify: Restart named
+
+- name: Definisikan forward & reverse zone
+  ansible.builtin.blockinfile:
+    path: /etc/named.rfc1912.zones
+    marker: "// {mark} ANSIBLE MANAGED {{ domain }}"
+    block: |
+      zone "{{ domain }}" IN {
+          type master;
+          file "nutanix-local.db";
+          allow-update { none; };
+      };
+
+      zone "{{ dns_reverse_zone }}" IN {
+          type master;
+          file "nutanix-local.rev";
+          allow-update { none; };
+      };
+  notify: Restart named
+
+- name: Tulis zone file
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/var/named/{{ item.dest }}"
+    owner: root
+    group: named
+    mode: "0640"
+  loop:
+    - { src: nutanix-local.db.j2,  dest: nutanix-local.db }
+    - { src: nutanix-local.rev.j2, dest: nutanix-local.rev }
+  notify: Restart named
+
+- name: Validasi named.conf
+  ansible.builtin.command: named-checkconf
+  changed_when: false
+
+- name: Validasi forward zone
+  ansible.builtin.command: "named-checkzone {{ domain }} /var/named/nutanix-local.db"
+  changed_when: false
+
+- name: Validasi reverse zone
+  ansible.builtin.command: "named-checkzone {{ dns_reverse_zone }} /var/named/nutanix-local.rev"
+  changed_when: false
+
+- name: Enable & start named
+  ansible.builtin.systemd:
+    name: named
+    enabled: true
+    state: started
+
+- name: Buka firewall DNS
+  ansible.posix.firewalld:
+    service: dns
+    permanent: true
+    immediate: true
+    state: enabled
+
+- name: Flush handlers
+  ansible.builtin.meta: flush_handlers
+
+- name: Tes resolve record
+  ansible.builtin.command: "dig +short @{{ dns_server_ip }} {{ item.name }}.{{ domain }}"
+  register: dig_out
+  changed_when: false
+  failed_when: dig_out.stdout | trim != item.ip
+  loop: "{{ dns_records }}"

@@ -1,0 +1,19 @@
+---
+- name: Tambah repo docker-ce
+  ansible.builtin.get_url:
+    url: "{{ docker_repo_url }}"
+    dest: /etc/yum.repos.d/docker-ce.repo
+    mode: "0644"
+  when: docker_install | bool
+
+- name: Install docker-ce, docker-ce-cli, containerd.io
+  ansible.builtin.dnf:
+    name: [docker-ce, docker-ce-cli, containerd.io]
+    state: present
+  when: docker_install | bool
+
+- name: Enable & start docker
+  ansible.builtin.systemd:
+    name: docker
+    enabled: true
+    state: started

@@ -1,0 +1,152 @@
+---
+- name: Ambil definisi cluster '{{ nkp_cluster_key }}'
+  ansible.builtin.set_fact:
+    nkp_c: "{{ nkp_clusters[nkp_cluster_key] }}"
+
+- name: Set path kubeconfig & log
+  ansible.builtin.set_fact:
+    nkp_kubeconfig: "{{ nkp_workdir }}/{{ nkp_c.name }}.conf"
+    nkp_mgmt_kubeconfig: "{{ nkp_workdir }}/{{ nkp_clusters.management.name }}.conf"
+    nkp_log: "{{ nkp_workdir }}/logs/create-{{ nkp_c.name }}.log"
+    nkp_use_mgmt: "{{ (not nkp_c.self_managed) and (nkp_workload_via_mgmt | bool) }}"
+
+- name: Deploy cluster {{ nkp_c.name }}
+  become: false
+  block:
+    - name: Cek kubeconfig existing (idempotent)
+      ansible.builtin.stat:
+        path: "{{ nkp_kubeconfig }}"
+      register: kc
+
+    - name: Pastikan kubeconfig management cluster ada
+      ansible.builtin.stat:
+        path: "{{ nkp_mgmt_kubeconfig }}"
+      register: mgmt_kc
+      when: nkp_use_mgmt | bool
+
+    - name: Assert management cluster sudah ada
+      ansible.builtin.assert:
+        that: mgmt_kc.stat.exists
+        fail_msg: "Kubeconfig {{ nkp_mgmt_kubeconfig }} tidak ada. Jalankan --tags mgmt dulu."
+      when: nkp_use_mgmt | bool
+
+    - name: Info log
+      ansible.builtin.debug:
+        msg: "Proses bisa 30-60 menit. Pantau di bastion: tail -f {{ nkp_log }}"
+      when: not kc.stat.exists
+
+    - name: nkp create cluster nutanix ({{ nkp_c.name }})
+      ansible.builtin.shell: >-
+        nkp create cluster nutanix
+        --cluster-name={{ nkp_c.name | quote }}
+        --endpoint="$NUTANIX_ENDPOINT"
+        --control-plane-prism-element-cluster={{ nutanix_pe_cluster | quote }}
+        --worker-prism-element-cluster={{ nutanix_pe_cluster | quote }}
+        --control-plane-subnets={{ nutanix_subnet | quote }}
+        --worker-subnets={{ nutanix_subnet | quote }}
+        --control-plane-endpoint-ip={{ nkp_c.control_plane_vip }}
+        --csi-storage-container={{ nutanix_storage_container | quote }}
+        --control-plane-vm-image={{ nkp_vm_image | quote }}
+        --worker-vm-image={{ nkp_vm_image | quote }}
+        --registry-mirror-url="$MIRROR_REGISTRY_URL"
+        --registry-mirror-username="$MIRROR_REGISTRY_USERNAME"
+        --registry-mirror-password="$MIRROR_REGISTRY_PASSWORD"
+        --registry-mirror-cacert="$MIRROR_REGISTRY_CACERT"
+        {% if nkp_c.use_private_registry | default(false) %}
+        --registry-url="$PRIVATE_REGISTRY_URL"
+        --registry-username="$PRIVATE_REGISTRY_USERNAME"
+        --registry-password="$PRIVATE_REGISTRY_PASSWORD"
+        --registry-cacert="$PRIVATE_REGISTRY_CACERT"
+        {% endif %}
+        --kubernetes-service-load-balancer-ip-range={{ nkp_c.metallb_ip_range }}
+        --ssh-public-key-file={{ nkp_ssh_public_key_file | quote }}
+        --control-plane-replicas {{ nkp_c.control_plane.replicas }}
+        --control-plane-vcpus {{ nkp_c.control_plane.vcpus }}
+        --control-plane-cores-per-vcpu {{ nkp_c.control_plane.cores_per_vcpu }}
+        --control-plane-memory {{ nkp_c.control_plane.memory }}
+        --worker-replicas {{ nkp_c.worker.replicas }}
+        --worker-vcpus {{ nkp_c.worker.vcpus }}
+        --worker-cores-per-vcpu {{ nkp_c.worker.cores_per_vcpu }}
+        --worker-memory {{ nkp_c.worker.memory }}
+        {% if nutanix_insecure | bool %}--insecure{% endif %}
+        {% if nkp_c.self_managed %}--self-managed{% endif %}
+        {% if nkp_use_mgmt | bool %}--kubeconfig={{ nkp_mgmt_kubeconfig | quote }}{% endif %}
+        > {{ nkp_log }} 2>&1
+      args:
+        chdir: "{{ nkp_workdir }}"
+        executable: /bin/bash
+      environment:
+        NUTANIX_USER: "{{ nutanix_user }}"
+        NUTANIX_PASSWORD: "{{ nutanix_password }}"
+        NUTANIX_ENDPOINT: "{{ nutanix_endpoint }}"
+        MIRROR_REGISTRY_URL: "{{ mirror_registry_url }}"
+        MIRROR_REGISTRY_USERNAME: "{{ mirror_registry_username }}"
+        MIRROR_REGISTRY_PASSWORD: "{{ mirror_registry_password }}"
+        MIRROR_REGISTRY_CACERT: "{{ mirror_registry_cacert }}"
+        PRIVATE_REGISTRY_URL: "{{ app_registry_url }}"
+        PRIVATE_REGISTRY_USERNAME: "{{ private_registry_username }}"
+        PRIVATE_REGISTRY_PASSWORD: "{{ private_registry_password }}"
+        PRIVATE_REGISTRY_CACERT: "{{ app_registry_cacert }}"
+      when: not kc.stat.exists
+      async: "{{ nkp_create_timeout }}"
+      poll: 60
+
+    - name: Ambil kubeconfig workload cluster dari management cluster
+      ansible.builtin.shell: >-
+        nkp get kubeconfig -c {{ nkp_c.name | quote }}
+        --kubeconfig={{ nkp_mgmt_kubeconfig | quote }}
+        > {{ nkp_kubeconfig | quote }}
+      args:
+        chdir: "{{ nkp_workdir }}"
+        creates: "{{ nkp_kubeconfig }}"
+      register: get_kc
+      until: get_kc.rc == 0
+      retries: 10
+      delay: 30
+      when: nkp_use_mgmt | bool
+
+    - name: Permission kubeconfig
+      ansible.builtin.file:
+        path: "{{ nkp_kubeconfig }}"
+        mode: "0600"
+
+    - name: kubectl get nodes
+      ansible.builtin.command: "kubectl --kubeconfig {{ nkp_kubeconfig }} get nodes -o wide"
+      register: nodes
+      changed_when: false
+
+    - name: Tampilkan nodes
+      ansible.builtin.debug:
+        var: nodes.stdout_lines
+
+    - name: Ambil URL & kredensial dashboard Kommander (management saja)
+      ansible.builtin.shell: >-
+        nkp get dashboard --kubeconfig={{ nkp_kubeconfig | quote }}
+        > {{ nkp_workdir }}/{{ nkp_c.name }}-dashboard.txt
+        && chmod 600 {{ nkp_workdir }}/{{ nkp_c.name }}-dashboard.txt
+      register: dash
+      until: dash.rc == 0
+      retries: 30
+      delay: 60
+      changed_when: false
+      when: nkp_c.self_managed
+
+    - name: Info dashboard
+      ansible.builtin.debug:
+        msg: "Kredensial dashboard tersimpan di {{ nkp_workdir }}/{{ nkp_c.name }}-dashboard.txt (bastion)"
+      when: nkp_c.self_managed
+
+  rescue:
+    - name: Tail log create cluster
+      ansible.builtin.command: "tail -n 60 {{ nkp_log }}"
+      register: tail_log
+      changed_when: false
+      failed_when: false
+
+    - name: Tampilkan log
+      ansible.builtin.debug:
+        var: tail_log.stdout_lines
+
+    - name: Gagal
+      ansible.builtin.fail:
+        msg: "Deploy {{ nkp_c.name }} gagal. Lihat {{ nkp_log }} di bastion."

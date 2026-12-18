@@ -1,0 +1,144 @@
+---
+# =====================================================================
+# Variabel global deploy NKP airgap
+# Rujukan: dimMaryanto93/ntnx-ncs-core docs/04b-deploying-airgap-nkp-from-scratch-with-cli.md
+# Password diambil dari group_vars/all/vault.yml (ansible-vault).
+# =====================================================================
+
+# Direktori lokal (controller) untuk menyimpan sertifikat yang dibagikan antar host
+local_artifacts_dir: "{{ playbook_dir }}/artifacts"
+
+# ---------------------------------------------------------------------
+# DNS (BIND)
+# ---------------------------------------------------------------------
+domain: nutanix.local
+dns_server_ip: 10.10.20.1
+dns_allow_query: any
+dns_forwarders: []            # contoh: [8.8.8.8] (kosongkan untuk full airgap)
+dns_zone_serial: 2026121801   # naikkan setiap mengubah record
+dns_reverse_prefix: 10.10.20  # network /24 untuk reverse zone
+dns_reverse_zone: "20.10.10.in-addr.arpa"
+dns_records:
+  - { name: ns1,      ip: 10.10.20.1 }
+  - { name: airgap,   ip: 10.10.20.2 }
+  - { name: bastion,  ip: 10.10.20.3 }
+  - { name: registry, ip: 10.10.20.50 }
+
+# ---------------------------------------------------------------------
+# Docker engine (mirror registry host & bastion)
+# ---------------------------------------------------------------------
+docker_install: true
+docker_repo_url: https://download.docker.com/linux/rhel/docker-ce.repo
+
+# ---------------------------------------------------------------------
+# Private Mirror Registry (distribution / registry:2)
+# ---------------------------------------------------------------------
+mirror_registry_fqdn: "airgap.{{ domain }}"
+mirror_registry_port: 5000
+mirror_registry_endpoint: "{{ mirror_registry_fqdn }}:{{ mirror_registry_port }}"
+mirror_registry_url: "https://{{ mirror_registry_endpoint }}"
+mirror_registry_username: admin
+mirror_registry_password: "{{ vault_mirror_registry_password }}"
+mirror_registry_base_dir: /opt/registry          # berisi certs/ dan auth/
+mirror_registry_data_dir: /mnt/registry
+mirror_registry_container_name: DockerRegistry
+mirror_registry_image: "registry:2"
+mirror_registry_image_tar: ""                    # path tar registry:2 di host (opsional, untuk full airgap)
+mirror_registry_cert_days: 365
+mirror_registry_cert_cn: "*.{{ domain }}"
+mirror_registry_cert_sans:
+  - "DNS:*.{{ domain }}"
+  - "DNS:{{ domain }}"
+# Path CA di host docker (sesuai dokumen)
+mirror_registry_cacert: "/etc/docker/certs.d/{{ mirror_registry_endpoint }}/registry.crt"
+
+# ---------------------------------------------------------------------
+# Private Registry untuk images aplikasi (nginx reverse proxy -> Nexus OSS)
+# Instalasi Nexus OSS TIDAK termasuk (lihat artikel terpisah di dokumen).
+# ---------------------------------------------------------------------
+app_registry_fqdn: "registry.{{ domain }}"
+app_registry_url: "https://{{ app_registry_fqdn }}"
+app_registry_ui_port: 8081
+app_registry_docker_port: 8086
+app_registry_hosted_port: 8087
+app_registry_client_max_body_size: 500M
+# Default: pakai ulang sertifikat wildcard dari mirror registry.
+# Isi path lokal (controller) bila ingin sertifikat sendiri.
+app_registry_cert_src: "{{ local_artifacts_dir }}/certs/domain.crt"
+app_registry_key_src: "{{ local_artifacts_dir }}/certs/domain.key"
+app_registry_cacert: "/etc/docker/certs.d/{{ app_registry_fqdn }}/registry.crt"
+
+# ---------------------------------------------------------------------
+# Bastion
+# ---------------------------------------------------------------------
+bastion_user: nutanix
+bastion_home: "/home/{{ bastion_user }}"
+bastion_iface: ens3
+bastion_disable_gro: true
+bastion_packages: [curl, wget, tar, zip, tmux, git, ethtool, jq]
+bastion_ssh_key_comment: "nkp@{{ domain }}"
+bastion_install_kubectl: true
+kubectl_version: v1.30.5
+kubectl_url: "https://dl.k8s.io/release/{{ kubectl_version }}/bin/linux/amd64/kubectl"
+bastion_install_helm: true
+helm_version: v3.16.3
+helm_url: "https://get.helm.sh/helm-{{ helm_version }}-linux-amd64.tar.gz"
+
+# ---------------------------------------------------------------------
+# NKP bundle
+# ---------------------------------------------------------------------
+nkp_workdir: "{{ bastion_home }}/nkp"
+# Jika bundle masih di controller, isi path lokalnya agar di-copy ke bastion.
+# Jika sudah ada di bastion (di nkp_workdir), biarkan kosong.
+nkp_bundle_local_src: ""
+nkp_bundle_glob: "nkp-air-gapped-bundle*.tar.gz"
+nkp_image_bundles:
+  - "container-images/konvoy-image-bundle*.tar"
+  - "container-images/kommander-image-bundle*.tar"
+  - "container-images/nkp-catalog-applications-image-bundle*.tar"
+nkp_push_timeout: 7200
+
+# ---------------------------------------------------------------------
+# Nutanix Prism Central / Prism Element
+# ---------------------------------------------------------------------
+nutanix_endpoint: "https://prism-central.{{ domain }}:9440"
+nutanix_user: admin
+nutanix_password: "{{ vault_nutanix_password }}"
+nutanix_insecure: true
+nutanix_pe_cluster: "<prism-element-cluster-name>"
+nutanix_subnet: "<subnet-name>"
+nutanix_storage_container: "<storage-container-name>"
+# Image NKP (qcow2) harus sudah di-upload ke Prism Central
+nkp_vm_image: nkp-rocky-9.5-release-1.30.5-20241204003513.qcow2
+nkp_ssh_public_key_file: "{{ bastion_home }}/.ssh/id_ed25519.pub"
+nkp_create_timeout: 5400
+
+# Private registry yang dipakai workload cluster
+private_registry_username: nkp-user
+private_registry_password: "{{ vault_private_registry_password }}"
+
+# Workload cluster dibuat dengan kubeconfig management cluster (agar
+# langsung di-manage Kommander). Set false untuk mengikuti dokumen persis.
+nkp_workload_via_mgmt: true
+
+# ---------------------------------------------------------------------
+# Definisi cluster
+# ---------------------------------------------------------------------
+nkp_clusters:
+  management:
+    name: nkp-kommander-hpoc1020
+    self_managed: true
+    use_private_registry: false
+    control_plane_vip: 10.10.20.5
+    metallb_ip_range: 10.10.20.6-10.10.20.9
+    control_plane: { replicas: 1, vcpus: 8, cores_per_vcpu: 1, memory: 16 }
+    worker:        { replicas: 3, vcpus: 8, cores_per_vcpu: 1, memory: 16 }
+  workload:
+    name: nkp-worker-hpoc1020
+    self_managed: false
+    use_private_registry: true
+    # WAJIB berbeda dari management cluster
+    control_plane_vip: 10.10.20.10
+    metallb_ip_range: 10.10.20.11-10.10.20.14
+    control_plane: { replicas: 3, vcpus: 8, cores_per_vcpu: 1, memory: 8 }
+    worker:        { replicas: 3, vcpus: 8, cores_per_vcpu: 1, memory: 8 }
