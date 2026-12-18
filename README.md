@@ -1,5 +1,7 @@
 # Ansible – Deploy NKP Airgap (Nutanix Kubernetes Platform)
 
+> 📘 **Langkah demi langkah penggunaan: [docs/PANDUAN.md](docs/PANDUAN.md)**
+
 Otomasi dari panduan
 [04b-deploying-airgap-nkp-from-scratch-with-cli.md](https://github.com/dimMaryanto93/ntnx-ncs-core/blob/main/docs/04b-deploying-airgap-nkp-from-scratch-with-cli.md).
 
