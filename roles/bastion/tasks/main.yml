@@ -15,6 +15,31 @@
   when: bastion_disable_gro | bool
   changed_when: false
 
+- name: Set DNS bastion ke {{ dns_server_ip }} (NetworkManager)
+  ansible.builtin.command: >-
+    nmcli c modify {{ bastion_iface }}
+    ipv4.dns {{ dns_server_ip }}
+    ipv4.dns-search {{ domain }}
+    ipv4.ignore-auto-dns yes
+  when: bastion_set_dns | bool
+  changed_when: false
+
+- name: Terapkan DNS tanpa memutus koneksi
+  ansible.builtin.command: "nmcli device reapply {{ bastion_iface }}"
+  when: bastion_set_dns | bool
+  changed_when: false
+
+- name: Pastikan nama registry ter-resolve
+  ansible.builtin.command: "getent hosts {{ item }}"
+  loop:
+    - "{{ mirror_registry_fqdn }}"
+    - "{{ app_registry_fqdn }}"
+  register: resolve_check
+  until: resolve_check.rc == 0
+  retries: 5
+  delay: 3
+  changed_when: false
+
 - name: Install paket dasar
   ansible.builtin.dnf:
     name: "{{ bastion_packages }}"

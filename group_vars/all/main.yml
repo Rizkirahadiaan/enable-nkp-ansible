@@ -12,17 +12,19 @@ local_artifacts_dir: "{{ playbook_dir }}/artifacts"
 # DNS (BIND)
 # ---------------------------------------------------------------------
 domain: nutanix.local
-dns_server_ip: 10.10.20.1
+dns_server_ip: 10.10.20.3     # DNS berjalan di VM bastion
 dns_allow_query: any
 dns_forwarders: []            # contoh: [8.8.8.8] (kosongkan untuk full airgap)
 dns_zone_serial: 2026121801   # naikkan setiap mengubah record
 dns_reverse_prefix: 10.10.20  # network /24 untuk reverse zone
 dns_reverse_zone: "20.10.10.in-addr.arpa"
+# ptr: false = alias (tidak dibuatkan record PTR), karena satu IP cukup satu PTR
 dns_records:
-  - { name: ns1,      ip: 10.10.20.1 }
-  - { name: airgap,   ip: 10.10.20.2 }
   - { name: bastion,  ip: 10.10.20.3 }
+  - { name: ns1,      ip: 10.10.20.3, ptr: false }   # DNS di bastion
+  - { name: airgap,   ip: 10.10.20.3, ptr: false }   # mirror registry di bastion
   - { name: registry, ip: 10.10.20.50 }
+  # - { name: prism-central, ip: <IP Prism Central> }
 
 # ---------------------------------------------------------------------
 # Docker engine (mirror registry host & bastion)
@@ -94,6 +96,8 @@ bastion_user: nutanix
 bastion_home: "/home/{{ bastion_user }}"
 bastion_iface: ens3
 bastion_disable_gro: true
+# Arahkan resolver bastion ke DNS lokal (BIND di bastion) via NetworkManager
+bastion_set_dns: true
 bastion_packages: [curl, wget, tar, zip, tmux, git, ethtool, jq]
 bastion_ssh_key_comment: "nkp@{{ domain }}"
 bastion_install_kubectl: true

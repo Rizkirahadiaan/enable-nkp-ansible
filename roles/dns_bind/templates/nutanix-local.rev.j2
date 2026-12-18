@@ -8,6 +8,6 @@ $TTL 86400
                 86400       ; Minimum TTL
 )
 @       IN  NS  ns1.{{ domain }}.
-{% for r in dns_records if r.ip.startswith(dns_reverse_prefix ~ '.') %}
+{% for r in dns_records if r.ip.startswith(dns_reverse_prefix ~ '.') and (r.ptr | default(true)) %}
 {{ '%-6s' | format(r.ip.split('.')[-1]) }} IN  PTR {{ r.name }}.{{ domain }}.
 {% endfor %}

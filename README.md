@@ -5,14 +5,19 @@ Otomasi dari panduan
 
 ## Topologi (default lab)
 
-| Host | IP | Role |
-|------|----|------|
-| ns1.nutanix.local | 10.10.20.1 | DNS (BIND) |
-| airgap.nutanix.local | 10.10.20.2 | Private mirror registry (`registry:2`, port 5000) |
-| bastion | 10.10.20.3 | NKP CLI, docker, kubectl, helm |
-| registry.nutanix.local | 10.10.20.50 | nginx → Nexus OSS (registry image aplikasi) |
+Cukup **2 VM** (Rocky Linux 9, user `nutanix` dengan sudo):
 
-Semua host Rocky Linux 9. User `nutanix` punya akses sudo.
+| VM | IP | Fungsi | Spesifikasi minimal |
+|----|----|--------|---------------------|
+| `nkp-bastion` (`bastion`, `ns1`, `airgap`.nutanix.local) | 10.10.20.3 | DNS (BIND), mirror registry `registry:2` port 5000, NKP CLI, docker, kubectl, helm, bootstrap cluster | 4 vCPU, 16 GB RAM, disk ≥ 300 GB, UEFI |
+| `registry` (registry.nutanix.local) | 10.10.20.50 | Nexus OSS + nginx (registry image aplikasi) | 4 vCPU, 8 GB RAM, disk ≥ 200 GB |
+
+- `ns1` dan `airgap` adalah alias DNS ke IP bastion. Nama host di dokumen tetap dipakai, jadi `airgap.nutanix.local:5000` tetap berlaku.
+- Disk bastion menampung bundle NKP (tar + hasil extract) **dan** data mirror registry (`/mnt/registry`).
+- DNS subnet Nutanix (IPAM) untuk node NKP diarahkan ke IP bastion (`dns_server_ip`).
+- Bastion otomatis diarahkan memakai DNS lokal lewat `nmcli` (`bastion_set_dns: true`). Nama koneksi
+  NetworkManager harus sama dengan `bastion_iface` (cek dengan `nmcli c`).
+- Untuk memisahkan DNS/mirror ke VM sendiri lagi, cukup ubah grup di `inventory/hosts.yml` dan `dns_records`.
 
 ## Tahapan (`site.yml`)
 
