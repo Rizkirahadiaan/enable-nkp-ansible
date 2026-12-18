@@ -1,0 +1,252 @@
+---
+# Nexus Repository OSS sebagai private registry image aplikasi.
+# Port connector docker: group = app_registry_docker_port (8086),
+# hosted = app_registry_hosted_port (8087). Diakses lewat nginx (role app_registry_proxy).
+
+- name: Direktori data Nexus (uid 200 di dalam container)
+  ansible.builtin.file:
+    path: "{{ nexus_data_dir }}"
+    state: directory
+    owner: "200"
+    group: "200"
+    mode: "0755"
+
+- name: Cek image {{ nexus_image }}
+  ansible.builtin.command: "docker image inspect {{ nexus_image }}"
+  register: nx_image
+  changed_when: false
+  failed_when: false
+
+- name: Load image Nexus dari tar (airgap)
+  ansible.builtin.command: "docker load -i {{ nexus_image_tar }}"
+  when:
+    - nx_image.rc != 0
+    - nexus_image_tar | length > 0
+
+- name: Cek container {{ nexus_container_name }}
+  ansible.builtin.command: "docker inspect --type container {{ nexus_container_name }}"
+  register: nx_container
+  changed_when: false
+  failed_when: false
+
+- name: Jalankan container Nexus
+  ansible.builtin.command:
+    argv:
+      - docker
+      - run
+      - -d
+      - --name
+      - "{{ nexus_container_name }}"
+      - --restart=always
+      - -p
+      - "{{ nexus_bind_address }}:{{ app_registry_ui_port }}:8081"
+      - -p
+      - "{{ nexus_bind_address }}:{{ app_registry_docker_port }}:{{ app_registry_docker_port }}"
+      - -p
+      - "{{ nexus_bind_address }}:{{ app_registry_hosted_port }}:{{ app_registry_hosted_port }}"
+      - -v
+      - "{{ nexus_data_dir }}:/nexus-data:Z"
+      - -e
+      - "INSTALL4J_ADD_VM_PARAMS=-Xms{{ nexus_jvm_heap }} -Xmx{{ nexus_jvm_heap }} -XX:MaxDirectMemorySize={{ nexus_jvm_heap }}"
+      - "{{ nexus_image }}"
+  when: nx_container.rc != 0
+
+- name: Pastikan container running
+  ansible.builtin.command: "docker start {{ nexus_container_name }}"
+  changed_when: false
+
+- name: Tunggu Nexus siap (start pertama bisa 2-5 menit)
+  ansible.builtin.uri:
+    url: "{{ nexus_api }}/status/writable"
+    status_code: 200
+  register: nx_ready
+  until: nx_ready.status == 200
+  retries: 60
+  delay: 10
+
+# --- Password admin
+- name: Cek password admin sudah sesuai vault
+  ansible.builtin.uri:
+    url: "{{ nexus_api }}/status/check"
+    url_username: admin
+    url_password: "{{ nexus_admin_password }}"
+    force_basic_auth: true
+    status_code: [200, 401, 403]
+  register: nx_auth
+
+- name: Ganti password admin awal
+  when: nx_auth.status != 200
+  block:
+    - name: Baca password admin awal
+      ansible.builtin.slurp:
+        src: "{{ nexus_data_dir }}/admin.password"
+      register: nx_init_pw
+
+    - name: Set password admin dari vault
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/security/users/admin/change-password"
+        method: PUT
+        url_username: admin
+        url_password: "{{ nx_init_pw.content | b64decode | trim }}"
+        force_basic_auth: true
+        headers:
+          Content-Type: text/plain
+        body: "{{ nexus_admin_password }}"
+        status_code: 204
+      no_log: true
+
+# --- Konfigurasi via REST API
+- name: Konfigurasi Nexus
+  module_defaults:
+    ansible.builtin.uri:
+      url_username: admin
+      url_password: "{{ nexus_admin_password }}"
+      force_basic_auth: true
+      body_format: json
+  block:
+    - name: Aktifkan realm (termasuk Docker Bearer Token)
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/security/realms/active"
+        method: PUT
+        body: "{{ nexus_active_realms }}"
+        status_code: 204
+
+    - name: Set anonymous access
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/security/anonymous"
+        method: PUT
+        body:
+          enabled: "{{ nexus_anonymous_access | bool }}"
+          userId: anonymous
+          realmName: NexusAuthorizingRealm
+        status_code: 200
+
+    - name: Daftar blob store
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/blobstores"
+      register: nx_blobs
+
+    - name: Buat blob store {{ nexus_blobstore }}
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/blobstores/file"
+        method: POST
+        body:
+          name: "{{ nexus_blobstore }}"
+          path: "{{ nexus_blobstore }}"
+        status_code: 204
+      when: nexus_blobstore not in (nx_blobs.json | map(attribute='name') | list)
+
+    - name: Daftar repository
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/repositories"
+      register: nx_repos
+
+    - name: Set nama repository existing
+      ansible.builtin.set_fact:
+        nx_repo_names: "{{ nx_repos.json | map(attribute='name') | list }}"
+
+    - name: Buat docker proxy repository
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/repositories/docker/proxy"
+        method: POST
+        body:
+          name: "{{ item.name }}"
+          online: true
+          storage:
+            blobStoreName: "{{ nexus_blobstore }}"
+            strictContentTypeValidation: true
+          proxy:
+            remoteUrl: "{{ item.remote_url }}"
+            contentMaxAge: 1440
+            metadataMaxAge: 1440
+          negativeCache:
+            enabled: true
+            timeToLive: 1440
+          httpClient:
+            blocked: false
+            autoBlock: true
+          docker:
+            v1Enabled: false
+            forceBasicAuth: true
+          dockerProxy:
+            indexType: "{{ item.index_type | default('REGISTRY') }}"
+        status_code: 201
+      loop: "{{ nexus_docker_proxies }}"
+      when: item.name not in nx_repo_names
+
+    - name: Buat docker hosted repository (port {{ app_registry_hosted_port }})
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/repositories/docker/hosted"
+        method: POST
+        body:
+          name: "{{ nexus_docker_hosted }}"
+          online: true
+          storage:
+            blobStoreName: "{{ nexus_blobstore }}"
+            strictContentTypeValidation: true
+            writePolicy: allow
+          docker:
+            v1Enabled: false
+            forceBasicAuth: true
+            httpPort: "{{ app_registry_hosted_port | int }}"
+        status_code: 201
+      when: nexus_docker_hosted not in nx_repo_names
+
+    - name: Buat docker group repository (port {{ app_registry_docker_port }})
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/repositories/docker/group"
+        method: POST
+        body:
+          name: "{{ nexus_docker_group }}"
+          online: true
+          storage:
+            blobStoreName: "{{ nexus_blobstore }}"
+            strictContentTypeValidation: true
+          group:
+            memberNames: "{{ [nexus_docker_hosted] + (nexus_docker_proxies | map(attribute='name') | list) }}"
+          docker:
+            v1Enabled: false
+            forceBasicAuth: true
+            httpPort: "{{ app_registry_docker_port | int }}"
+        status_code: 201
+      when: nexus_docker_group not in nx_repo_names
+
+    - name: Cek role {{ nexus_docker_role }}
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/security/roles/{{ nexus_docker_role }}"
+        status_code: [200, 404]
+      register: nx_role
+
+    - name: Buat role docker pull/push
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/security/roles"
+        method: POST
+        body:
+          id: "{{ nexus_docker_role }}"
+          name: "{{ nexus_docker_role }}"
+          description: "Pull & push semua repository docker (NKP)"
+          privileges: [nx-repository-view-docker-*-*]
+          roles: []
+        status_code: 200
+      when: nx_role.status == 404
+
+    - name: Cek user {{ private_registry_username }}
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/security/users?userId={{ private_registry_username }}"
+      register: nx_user
+
+    - name: Buat user {{ private_registry_username }}
+      ansible.builtin.uri:
+        url: "{{ nexus_api }}/security/users"
+        method: POST
+        body:
+          userId: "{{ private_registry_username }}"
+          firstName: NKP
+          lastName: User
+          emailAddress: "{{ private_registry_username }}@{{ domain }}"
+          password: "{{ private_registry_password }}"
+          status: active
+          roles: ["{{ nexus_docker_role }}"]
+        status_code: 200
+      no_log: true
+      when: nx_user.json | selectattr('userId', 'equalto', private_registry_username) | list | length == 0

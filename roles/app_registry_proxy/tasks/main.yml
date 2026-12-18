@@ -1,6 +1,5 @@
 ---
-# Catatan: Nexus OSS (port 8081/8086/8087) diasumsikan sudah terpasang
-# di host ini sesuai artikel terpisah yang dirujuk dokumen.
+# Nexus OSS (port 8081/8086/8087) dipasang oleh role nexus.
 - name: Install nginx
   ansible.builtin.dnf:
     name: nginx

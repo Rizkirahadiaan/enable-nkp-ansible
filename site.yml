@@ -15,11 +15,16 @@
     - docker
     - mirror_registry
 
-- name: 3. Private registry untuk images aplikasi (nginx proxy)
+- name: 3. Private registry untuk images aplikasi (Nexus OSS + nginx)
   hosts: app_registry
   tags: [appregistry]
   roles:
-    - app_registry_proxy
+    - role: docker
+      tags: [nexus]
+    - role: nexus
+      tags: [nexus]
+    - role: app_registry_proxy
+      tags: [nginx]
 
 - name: 4. Siapkan bastion
   hosts: bastion

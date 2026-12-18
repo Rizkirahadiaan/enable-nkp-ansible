@@ -20,7 +20,7 @@ Semua host Rocky Linux 9. User `nutanix` punya akses sudo.
 |-----|------|-----|
 | `dns` | dns_bind | bind, forward/reverse zone, firewall, tes `dig` |
 | `mirror` | docker + mirror_registry | htpasswd, cert wildcard self-signed, container `registry:2`, firewall 5000 |
-| `appregistry` | app_registry_proxy | nginx TLS reverse proxy ke Nexus (8081/8086/8087) |
+| `appregistry` | docker + nexus + app_registry_proxy | Nexus OSS (container), password admin, realm Docker Token, blob store, repo docker hosted/group (+proxy opsional), user `nkp-user`; nginx TLS reverse proxy. Sub-tag: `nexus`, `nginx` |
 | `bastion` | bastion | SELinux permissive, GRO off, ssh key, docker, trust CA, docker login, kubectl, helm |
 | `bundle` | nkp_bundle | extract bundle, install `nkp`, `docker load` bootstrap image, `nkp push bundle` x3 |
 | `mgmt` | nkp_cluster (management) | `nkp create cluster nutanix --self-managed` + dashboard |
@@ -43,7 +43,8 @@ Semua host Rocky Linux 9. User `nutanix` punya akses sudo.
 4. Unduh **NKP Airgapped Bundle** dari Nutanix Portal. Letakkan di `~/nkp` pada bastion, atau isi
    `nkp_bundle_local_src` supaya di-copy dari controller.
 5. Upload image `nkp-rocky-9.5-*.qcow2` ke Prism Central. Langkah ini tidak termasuk dalam dokumen maupun playbook.
-6. Nexus OSS sudah terpasang di host `registry` (artikel terpisah), dan user `nkp-user` sudah dibuat.
+6. Host `registry` butuh RAM minimal 8 GB untuk Nexus. Untuk full airgap, siapkan image Nexus sebagai tar
+   (`docker save sonatype/nexus3:3.75.1 -o nexus.tar`) lalu isi `nexus_image_tar`.
 
 ## Menjalankan
 
@@ -59,11 +60,31 @@ Pembuatan cluster bisa memakan waktu 30–60 menit. Pantau dari bastion:
 Kubeconfig disimpan di `~/nkp/<cluster-name>.conf` pada bastion. Kredensial dashboard Kommander ada di
 `~/nkp/<mgmt-cluster>-dashboard.txt`.
 
+## Memakai private registry (Nexus)
+
+Setelah tahap `appregistry` selesai:
+
+| Akses | URL |
+|-------|-----|
+| UI Nexus | `https://registry.nutanix.local` (user `admin`, password dari vault) |
+| Pull (repo group, port 8086) | `registry.nutanix.local/<image>` |
+| Push/pull (repo hosted, port 8087) | `registry.nutanix.local/hosted/<image>` |
+
+```bash
+docker login registry.nutanix.local -u nkp-user
+docker tag myapp:1.0 registry.nutanix.local/hosted/myapp:1.0
+docker push registry.nutanix.local/hosted/myapp:1.0
+```
+
+Port Nexus hanya di-bind ke `127.0.0.1`, sehingga akses dari luar selalu lewat nginx (443).
+
 ## Perbedaan dengan dokumen asli
 
 - **htpasswd** dibuat dengan `httpd-tools`, bukan image `xmartlabs/htpasswd`, supaya tidak perlu pull image.
 - Path named.conf yang benar di Rocky 9 adalah `/etc/named.conf`. `allow-query` di-set `any` agar host lain bisa query.
 - Perintah `named-checkzone` memakai nama zone yang benar. Record PTR di-generate otomatis dari `dns_records`.
+- Nexus OSS dipasang otomatis oleh role `nexus` (dokumen hanya merujuk artikel terpisah), termasuk repo docker dan user `nkp-user`.
+- Upstream nginx memakai `127.0.0.1`, bukan `localhost`, supaya tidak mencoba IPv6 `::1`.
 - Permission sertifikat nginx 0644/0640, bukan 777. Ada SELinux boolean `httpd_can_network_connect`.
 - Cert dan key mirror registry di-fetch ke `artifacts/certs/` di controller, lalu didistribusikan ke bastion dan host nginx. Ini menggantikan `scp` manual.
 - `kubectl` dan `helm` dipasang dengan versi yang di-pin, bukan script `get-helm-3`.
@@ -74,6 +95,8 @@ Kubeconfig disimpan di `~/nkp/<cluster-name>.conf` pada bastion. Kredensial dash
 ## Idempotensi
 
 - Container registry, htpasswd, dan cert tidak dibuat ulang bila sudah ada.
+- Container Nexus, blob store, repository, role, dan user hanya dibuat bila belum ada. Password user yang sudah
+  ada tidak diubah ulang; ganti lewat UI Nexus bila vault berubah.
 - `docker load` dan `nkp push bundle` memakai marker di `~/nkp/.markers/`. Hapus marker untuk push ulang.
 - `nkp create cluster` dilewati bila `~/nkp/<cluster>.conf` sudah ada. Bila create gagal di tengah jalan,
   bersihkan dulu sisa bootstrap/VM (`nkp delete bootstrap`, hapus VM di Prism) sebelum menjalankan ulang.

@@ -53,9 +53,28 @@ mirror_registry_cert_sans:
 mirror_registry_cacert: "/etc/docker/certs.d/{{ mirror_registry_endpoint }}/registry.crt"
 
 # ---------------------------------------------------------------------
-# Private Registry untuk images aplikasi (nginx reverse proxy -> Nexus OSS)
-# Instalasi Nexus OSS TIDAK termasuk (lihat artikel terpisah di dokumen).
+# Private Registry untuk images aplikasi (Nexus OSS + nginx reverse proxy)
 # ---------------------------------------------------------------------
+nexus_image: "sonatype/nexus3:3.75.1"
+nexus_image_tar: ""                  # path tar image Nexus di host (opsional, untuk full airgap)
+nexus_container_name: nexus
+nexus_data_dir: /opt/nexus-data
+nexus_bind_address: 127.0.0.1        # hanya diakses lewat nginx; ganti 0.0.0.0 bila perlu akses langsung
+nexus_jvm_heap: 2703m
+nexus_api: "http://127.0.0.1:{{ app_registry_ui_port }}/service/rest/v1"
+nexus_admin_password: "{{ vault_nexus_admin_password }}"
+nexus_anonymous_access: false
+nexus_active_realms: [NexusAuthenticatingRealm, DockerToken]
+nexus_blobstore: docker
+nexus_docker_hosted: docker-hosted
+nexus_docker_group: docker-group
+nexus_docker_role: nx-docker-nkp
+# Proxy ke registry publik (butuh internet; kosongkan untuk full airgap). Contoh:
+# nexus_docker_proxies:
+#   - { name: docker-hub,  remote_url: "https://registry-1.docker.io", index_type: HUB }
+#   - { name: quay,        remote_url: "https://quay.io" }
+nexus_docker_proxies: []
+
 app_registry_fqdn: "registry.{{ domain }}"
 app_registry_url: "https://{{ app_registry_fqdn }}"
 app_registry_ui_port: 8081

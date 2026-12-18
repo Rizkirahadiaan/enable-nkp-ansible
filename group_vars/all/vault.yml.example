@@ -4,4 +4,5 @@
 #   ansible-vault encrypt group_vars/all/vault.yml
 vault_mirror_registry_password: "CHANGE_ME"
 vault_nutanix_password: "CHANGE_ME"
-vault_private_registry_password: "CHANGE_ME"
+vault_private_registry_password: "CHANGE_ME"   # password user nkp-user di Nexus
+vault_nexus_admin_password: "CHANGE_ME"         # password admin Nexus
